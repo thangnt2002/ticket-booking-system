@@ -2,8 +2,9 @@ package com.booking.common.outbox;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
+import com.booking.common.tracing.TraceContextCarrier;
 import lombok.RequiredArgsConstructor;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -19,16 +20,18 @@ import java.util.UUID;
  */
 @Component
 @RequiredArgsConstructor
-@ConditionalOnProperty(name = "app.messaging.enabled", havingValue = "true")
+@ConditionalOnExpression("${app.messaging.enabled:false} and ${app.outbox.enabled:true}")
 public class OutboxWriter {
 
     private final ObjectMapper objectMapper;
+    private final TraceContextCarrier traceContextCarrier;
 
     @PersistenceContext
     private EntityManager entityManager;
 
     @Transactional(propagation = Propagation.MANDATORY)
     public UUID append(String topic, UUID partitionKey, UUID aggregateId, Object event) {
+        TraceContextCarrier.TraceHeaders trace = traceContextCarrier.capture();
         OutboxMessage message = OutboxMessage.builder()
                 .id(UUID.randomUUID())
                 .aggregateId(aggregateId)
@@ -39,6 +42,8 @@ public class OutboxWriter {
                 .status(OutboxStatus.PENDING)
                 .retryCount(0)
                 .createdAt(Instant.now())
+                .traceParent(trace.traceparent())
+                .traceBaggage(trace.baggage())
                 .build();
         entityManager.persist(message);
         return message.getId();

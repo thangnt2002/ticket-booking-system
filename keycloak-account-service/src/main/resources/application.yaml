@@ -16,6 +16,10 @@ spring:
       properties:
         spring.json.add.type.headers: true
         spring.json.type.mapping: revertAccountMsg:com.booking.keycloakprofileservice.event.ProfileRevertEvent,notificationMsg:com.booking.keycloakprofileservice.event.NotificationEvent
+    template:
+      observation-enabled: true    # producer writes traceparent into Kafka record headers
+    listener:
+      observation-enabled: true    # listener continues the trace from the traceparent header
 
   datasource:
     url: jdbc:sqlserver://localhost:1433;databaseName=keycloak-profile-service;encrypt=true;trustServerCertificate=true;
@@ -62,6 +66,10 @@ app:
   internal:
     key: key
 
+  # enables OutboxWriter/OutboxRelay from common (table: V3__create_outbox_messages.sql)
+  messaging:
+    enabled: true
+
 eureka:
   client:
     service-url:
@@ -77,3 +85,9 @@ keycloak:
     username: admin
     password: bitnami123
 
+management:
+  tracing:
+    baggage:
+      remote-fields: userId, testId          # sent with the trace (W3C `baggage` header) over HTTP/Kafka
+      correlation:
+        fields: userId, testId               # copied into the MDC -> `userId` field in Kibana

@@ -1,13 +1,20 @@
 package com.booking.common.outbox;
 
 import com.booking.common.events.MessageHeaders;
+import com.booking.common.tracing.TraceContextCarrier;
+import io.micrometer.observation.ObservationRegistry;
+import jakarta.annotation.PreDestroy;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -19,23 +26,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/**
- * Polling outbox publisher.
- * <p>
- * Each round locks a batch with {@code UPDLOCK, READPAST}: concurrent relays on other
- * instances skip locked rows instead of blocking, so the relay scales horizontally with
- * no leader election and no double publishing. Rows are marked SENT in the same
- * transaction only after Kafka acknowledged them (acks=all), giving at-least-once
- * delivery; consumers de-duplicate on the {@link MessageHeaders#MESSAGE_ID} header.
- */
 @Slf4j
 @Component
-@ConditionalOnProperty(name = "app.messaging.enabled", havingValue = "true")
+@ConditionalOnExpression("${app.messaging.enabled:false} and ${app.outbox.enabled:true}")
 public class OutboxRelay {
 
     private static final String LOCK_BATCH_SQL = """
@@ -50,6 +49,7 @@ public class OutboxRelay {
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final TransactionTemplate transactionTemplate;
+    private final TraceContextCarrier traceContextCarrier;
     private final int batchSize;
     private final int maxRoundsPerTick;
     private final int maxRetries;
@@ -60,22 +60,38 @@ public class OutboxRelay {
     @PersistenceContext
     private EntityManager entityManager;
 
-    public OutboxRelay(KafkaTemplate<String, String> kafkaTemplate,
+    @SuppressWarnings("unchecked")
+    public OutboxRelay(ProducerFactory<?, ?> producerFactory,
+                       ObjectProvider<ObservationRegistry> observationRegistry,
+                       @Value("${spring.kafka.template.observation-enabled:false}") boolean observationEnabled,
                        PlatformTransactionManager transactionManager,
+                       TraceContextCarrier traceContextCarrier,
                        @Value("${app.outbox.batch-size:200}") int batchSize,
                        @Value("${app.outbox.max-rounds-per-tick:20}") int maxRoundsPerTick,
                        @Value("${app.outbox.max-retries:20}") int maxRetries,
                        @Value("${app.outbox.send-timeout:10s}") Duration sendTimeout,
                        @Value("${app.outbox.retention:7d}") Duration retention,
                        @Value("${app.outbox.max-backoff:5m}") Duration maxBackoff) {
-        this.kafkaTemplate = kafkaTemplate;
+
+        this.kafkaTemplate = new KafkaTemplate<>((ProducerFactory<String, String>) producerFactory, Map.of(
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class));
+
+        this.kafkaTemplate.setObservationEnabled(observationEnabled);
+        observationRegistry.ifAvailable(this.kafkaTemplate::setObservationRegistry);
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.traceContextCarrier = traceContextCarrier;
         this.batchSize = batchSize;
         this.maxRoundsPerTick = maxRoundsPerTick;
         this.maxRetries = maxRetries;
         this.sendTimeout = sendTimeout;
         this.retention = retention;
         this.maxBackoff = maxBackoff;
+    }
+
+    @PreDestroy
+    void close() {
+        kafkaTemplate.destroy();
     }
 
     @Scheduled(fixedDelayString = "${app.outbox.poll-interval-ms:200}")
@@ -118,7 +134,8 @@ public class OutboxRelay {
         // fire all sends first so the producer can batch them, then wait for the acks
         List<CompletableFuture<SendResult<String, String>>> futures = new ArrayList<>(batch.size());
         for (OutboxMessage message : batch) {
-            futures.add(send(message));
+            futures.add(traceContextCarrier.runInTrace(
+                    message.getTraceParent(), message.getTraceBaggage(), "outbox relay", () -> send(message)));
         }
 
         long deadline = System.nanoTime() + sendTimeout.toNanos();

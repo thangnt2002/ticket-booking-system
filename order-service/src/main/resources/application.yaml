@@ -61,8 +61,11 @@ spring:
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
     listener:
+      observation-enabled: true    # listener continues the trace from the traceparent header
       ack-mode: record
       concurrency: 3
+    template:
+      observation-enabled: true    # producer writes traceparent into Kafka record headers
 
   cloud:
     openfeign:
@@ -116,3 +119,10 @@ app:
     expiry-batch-size: 200
     expiry-scan-interval-ms: 15000
     ticket-cache-ttl: 2s
+
+management:
+  tracing:
+    baggage:
+      remote-fields: userId          # sent with the trace (W3C `baggage` header) over HTTP/Kafka
+      correlation:
+        fields: userId               # copied into the MDC -> `userId` field in Kibana

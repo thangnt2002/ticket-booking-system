@@ -73,6 +73,12 @@ public class OutboxMessage {
     @Column(name = "next_attempt_at")
     Instant nextAttemptAt;
 
+    @Column(name = "trace_parent", length = 100)
+    String traceParent;
+
+    @Column(name = "trace_baggage", length = 500)
+    String traceBaggage;
+
     void markSent(Instant now) {
         this.status = OutboxStatus.SENT;
         this.publishedAt = now;

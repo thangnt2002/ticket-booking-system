@@ -37,6 +37,8 @@ public class AuthenticationFilter implements GlobalFilter, Ordered {
     ObjectMapper objectMapper;
     TokenVerifier tokenVerifier;
 
+    static final String BAGGAGE_HEADER = "baggage";
+
     @NonFinal
     @Value("${app.api-prefix}")
     String apiPrefix;
@@ -50,8 +52,11 @@ public class AuthenticationFilter implements GlobalFilter, Ordered {
     };
 
     @Override
-    public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+    public Mono<Void> filter(ServerWebExchange original, GatewayFilterChain chain) {
         log.info("Enter gateway authentication filter");
+        ServerWebExchange exchange = original.mutate()
+                .request(request -> request.headers(headers -> headers.remove(BAGGAGE_HEADER)))
+                .build();
         if(isPublicEndpoint(exchange.getRequest())){
             return chain.filter(exchange);
         }

@@ -3,13 +3,13 @@ package com.booking.keycloakprofileservice.services.impl;
 import com.booking.common.exceptions.BusinessException;
 import com.booking.common.exceptions.ErrorCode;
 import com.booking.common.exceptions.NotFoundException;
+import com.booking.common.outbox.OutboxWriter;
 import com.booking.common.utils.UserUtils;
 import com.booking.keycloakprofileservice.dto.requests.UserRequest;
 import com.booking.keycloakprofileservice.entities.Role;
 import com.booking.keycloakprofileservice.entities.User;
 import com.booking.keycloakprofileservice.enums.RoleName;
 import com.booking.keycloakprofileservice.event.NotificationEvent;
-import com.booking.keycloakprofileservice.kafka.producer.NotificationProducer;
 import com.booking.keycloakprofileservice.mapper.UserMapper;
 import com.booking.keycloakprofileservice.repositories.RoleRepository;
 import com.booking.keycloakprofileservice.repositories.UserRepository;
@@ -35,6 +35,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.util.Collection;
@@ -52,9 +53,10 @@ public class UserServiceImpl implements UserService {
 
     UserRepository userRepository;
     UserMapper userMapper;
-    NotificationProducer notificationProducer;
     Keycloak keycloak;
     RoleRepository roleRepository;
+    OutboxWriter outboxWriter;
+    TransactionTemplate transactionTemplate;
 
     @NonFinal
     @Value("${spring.app-name}")
@@ -88,10 +90,13 @@ public class UserServiceImpl implements UserService {
             User user = userMapper.toUser(request);
             user.setId(null);
             user.setUserId(keycloakId);
-            user = userRepository.save(user);
 
-            sendWelcomeNotification(request);
-            return user;
+            return transactionTemplate.execute(status -> {
+                User saved = userRepository.save(user);
+                enqueueWelcomeNotification(saved);
+                log.info("[Create profile] Created user {} ({})", user.getUsername(), user.getId());
+                return saved;
+            });
         } catch (RuntimeException e) {
             log.error("[Create profile] Failed after Keycloak user {} was created, rolling back", keycloakId, e);
             deleteKeycloakUserQuietly(keycloakId);
@@ -154,7 +159,15 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
+    @Transactional
     public User getMyProfile() {
+        log.info("getting  me ...");
+        outboxWriter.append(TOPIC_USER_OB, UUID.fromString(currentKeycloakId()), UUID.fromString(currentKeycloakId()), NotificationEvent.builder()
+                .subject("Subject")
+                .channel("EMAIL")
+                .recipient("")
+                .body("Body for test")
+                .build());
         return userRepository.findByUserId(currentKeycloakId())
                 .orElseThrow(() -> new NotFoundException(ErrorCode.USER_NOT_FOUND));
     }
@@ -272,21 +285,15 @@ public class UserServiceImpl implements UserService {
         return credential;
     }
 
-    // ------------------------------------------------------------------ misc
 
-    private void sendWelcomeNotification(UserRequest request) {
-        if (!StringUtils.hasText(request.getEmail())) return;
-        try {
-            notificationProducer.sendNotificationEvent(TOPIC_USER_OB, NotificationEvent.builder()
-                    .subject("Subject")
-                    .channel("EMAIL")
-                    .recipient(request.getEmail())
-                    .body("Body for test")
-                    .build());
-        } catch (Exception e) {
-            // the account exists already; a lost welcome email must not fail the registration
-            log.error("[Create profile] Could not publish welcome notification for {}", request.getUsername(), e);
-        }
+    private void enqueueWelcomeNotification(User user) {
+        if (!StringUtils.hasText(user.getEmail())) return;
+        outboxWriter.append(TOPIC_USER_OB, user.getId(), user.getId(), NotificationEvent.builder()
+                .subject("Subject")
+                .channel("EMAIL")
+                .recipient(user.getEmail())
+                .body("Body for test")
+                .build());
     }
 
     private static String currentKeycloakId() {
